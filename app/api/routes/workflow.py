@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, s
 from loguru import logger
 
 from app.common.deps import get_current_user
+from app.core.encryption import decrypt, encrypt
 from app.common.services.audit_service import log_audit
 from app.common.services.email_service import send_collaboration_invite_email
 from app.common.services.webhook_dispatcher import (
@@ -38,6 +39,7 @@ from app.db.models.audit_log import AuditAction
 from app.db.models.document import Document, RoutingMode, RoutingStatus
 from app.db.models.document_participant import (
     DocumentParticipant,
+    ParticipantRole,
     ParticipantStatus,
 )
 from app.db.models.document_signing_target import (
@@ -54,6 +56,8 @@ from app.models.workflow_schemas import (
     GuestCommentOut,
     GuestDocumentOut,
     GuestParticipantOut,
+    ParticipantSigningDraftIn,
+    ParticipantSigningDraftOut,
     RejectDto,
     SendForSignatureDto,
     SigningTargetIn,
@@ -65,6 +69,9 @@ from app.models.workflow_schemas import (
 
 owner_router = APIRouter()   # mounted at /api/v1/documents
 guest_router = APIRouter()   # mounted at /api/v1/shared
+
+_SIGNING_DRAFT_KEY = "participant_signing_draft_encrypted"
+_SIGNING_DRAFT_SAVED_AT_KEY = "participant_signing_draft_saved_at"
 
 
 # ---- Helpers ----------------------------------------------------------------
@@ -390,6 +397,125 @@ async def delete_signing_target(
 # =============================================================================
 
 
+async def _get_user_participant(
+    document_id: UUID, user: User
+) -> tuple[Document, DocumentParticipant]:
+    doc = await Document.get_or_none(id=document_id, deleted_at=None)
+    if not doc:
+        raise HTTPException(404, "Document not found")
+
+    participant = await DocumentParticipant.get_or_none(
+        document_id=document_id,
+        user_id=user.id,
+        deleted_at=None,
+    )
+    if not participant:
+        participant = await DocumentParticipant.get_or_none(
+            document_id=document_id,
+            email__iexact=user.email,
+            deleted_at=None,
+        )
+    if not participant:
+        raise HTTPException(403, "You are not a participant on this document")
+    return doc, participant
+
+
+def _participant_action_error(doc: Document, participant: DocumentParticipant) -> str:
+    if doc.routing_status not in {RoutingStatus.SENT, RoutingStatus.IN_PROGRESS}:
+        status_label = doc.routing_status.value.replace("_", " ")
+        return (
+            f"This signing request is {status_label} and can no longer accept signatures."
+        )
+    if participant.role not in {ParticipantRole.SIGNER, ParticipantRole.REVIEWER}:
+        return "This invitation is view-only. Contact the sender if you need to sign."
+    if participant.status in {
+        ParticipantStatus.SIGNED,
+        ParticipantStatus.APPROVED,
+        ParticipantStatus.DECLINED,
+        ParticipantStatus.REVOKED,
+    }:
+        return "You have already completed your part of this signing request."
+    if doc.routing_mode == RoutingMode.SEQUENTIAL:
+        return "Another signer needs to complete their step before you can sign."
+    return "This signing request is not available for your account. Refresh the page or contact the sender."
+
+
+@owner_router.get(
+    "/{document_id}/participant-draft",
+    response_model=ParticipantSigningDraftOut,
+)
+async def get_participant_signing_draft(
+    document_id: UUID,
+    user: User = Depends(get_current_user),
+) -> ParticipantSigningDraftOut:
+    """Return the current participant's encrypted-at-rest editor draft."""
+    _, participant = await _get_user_participant(document_id, user)
+    metadata = participant.metadata or {}
+    encrypted_draft = metadata.get(_SIGNING_DRAFT_KEY)
+    if not encrypted_draft:
+        return ParticipantSigningDraftOut()
+
+    try:
+        raw = json.loads(decrypt(encrypted_draft))
+        placements = [PlacementDto(**item) for item in raw]
+        saved_at = metadata.get(_SIGNING_DRAFT_SAVED_AT_KEY)
+        return ParticipantSigningDraftOut(placements=placements, saved_at=saved_at)
+    except Exception as exc:
+        logger.exception(f"participant signing draft could not be decrypted: {exc}")
+        # Keep the signer unblocked if an old/corrupt draft cannot be opened.
+        metadata.pop(_SIGNING_DRAFT_KEY, None)
+        metadata.pop(_SIGNING_DRAFT_SAVED_AT_KEY, None)
+        participant.metadata = metadata
+        await participant.save()
+        return ParticipantSigningDraftOut()
+
+
+@owner_router.put(
+    "/{document_id}/participant-draft",
+    response_model=ParticipantSigningDraftOut,
+)
+async def save_participant_signing_draft(
+    document_id: UUID,
+    payload: ParticipantSigningDraftIn,
+    user: User = Depends(get_current_user),
+) -> ParticipantSigningDraftOut:
+    """Save a participant's signing placements without signing the document."""
+    doc, participant = await _get_user_participant(document_id, user)
+    if doc.routing_status not in {RoutingStatus.SENT, RoutingStatus.IN_PROGRESS}:
+        raise HTTPException(409, "This signing request is no longer active.")
+    if participant.role not in {ParticipantRole.SIGNER, ParticipantRole.REVIEWER}:
+        raise HTTPException(403, "This invitation is view-only.")
+    if participant.status in {
+        ParticipantStatus.SIGNED,
+        ParticipantStatus.APPROVED,
+        ParticipantStatus.DECLINED,
+        ParticipantStatus.REVOKED,
+    }:
+        raise HTTPException(409, "Your part of this signing request is already complete.")
+
+    saved_at = datetime.now(timezone.utc)
+    metadata = dict(participant.metadata or {})
+    if payload.placements:
+        raw_placements = [
+            placement.model_dump(mode="json") for placement in payload.placements
+        ]
+        serialized = json.dumps(raw_placements, separators=(",", ":"))
+        if len(serialized.encode("utf-8")) > 1_000_000:
+            raise HTTPException(413, "Signing draft is too large to save.")
+        metadata[_SIGNING_DRAFT_KEY] = encrypt(serialized)
+        metadata[_SIGNING_DRAFT_SAVED_AT_KEY] = saved_at.isoformat()
+    else:
+        metadata.pop(_SIGNING_DRAFT_KEY, None)
+        metadata.pop(_SIGNING_DRAFT_SAVED_AT_KEY, None)
+    participant.metadata = metadata
+    await participant.save()
+
+    return ParticipantSigningDraftOut(
+        placements=payload.placements,
+        saved_at=saved_at if payload.placements else None,
+    )
+
+
 @owner_router.post("/{document_id}/participant-sign", response_model=WorkflowStatusOut)
 async def participant_sign(
     document_id: UUID,
@@ -398,28 +524,17 @@ async def participant_sign(
 ) -> WorkflowStatusOut:
     """Allow a registered user who is an active participant to sign the document.
 
-    Accepts an optional JSON-encoded list of placements (same schema as the
-    owner restamp endpoint) and an optional signature image upload. The stamped
-    PDF is saved as ``completed_file_url`` and the workflow is advanced exactly
-    as it would be for a guest signing via a magic link.
+    Accepts a JSON-encoded list of placements (same schema as the owner
+    restamp endpoint). The user's saved signature is applied where requested.
+    The stamped PDF is saved as ``completed_file_url`` and the workflow advances
+    as it would for a guest signing via a magic link.
     """
     # -- Resolve document -------------------------------------------------------
-    doc = await Document.get_or_none(id=document_id, deleted_at=None)
-    if not doc:
-        raise HTTPException(404, "Document not found")
-
-    # -- Verify caller is an active participant ---------------------------------
-    p = await DocumentParticipant.get_or_none(
-        document_id=document_id, email=user.email, deleted_at=None
-    )
-    if not p:
-        raise HTTPException(403, "You are not a participant on this document")
+    doc, p = await _get_user_participant(document_id, user)
 
     # -- Verify it is their turn ------------------------------------------------
     if not await is_participant_actionable(doc, p):
-        raise HTTPException(
-            403, "It's not your turn to sign yet, or the workflow has closed."
-        )
+        raise HTTPException(409, _participant_action_error(doc, p))
 
     # -- Block on unresolved comments ------------------------------------------
     unresolved = await DocumentComment.filter(
@@ -472,7 +587,12 @@ async def participant_sign(
             for pl in placement_dtos
         ]
 
-        stamped_bytes, _outcome = await restamp_pdf(pdf_bytes, placement_objs, user.id)
+        stamped_bytes, outcome = await restamp_pdf(pdf_bytes, placement_objs, user.id)
+        if outcome.failed:
+            raise HTTPException(
+                400,
+                "Some signing fields could not be added: " + "; ".join(outcome.errors),
+            )
     else:
         stamped_bytes = pdf_bytes
 
@@ -491,6 +611,13 @@ async def participant_sign(
         snap = await record_signature(doc, p)
     except ValueError as exc:
         raise HTTPException(403, str(exc)) from exc
+
+    # A completed signature consumes this participant's draft.
+    metadata = dict(p.metadata or {})
+    metadata.pop(_SIGNING_DRAFT_KEY, None)
+    metadata.pop(_SIGNING_DRAFT_SAVED_AT_KEY, None)
+    p.metadata = metadata
+    await p.save()
 
     # -- Notify the next signer in sequential workflows ------------------------
     if doc.routing_mode == RoutingMode.SEQUENTIAL and not snap.is_complete:
@@ -633,9 +760,7 @@ async def guest_sign(
     """
     doc, p = await _get_participant_by_token(invite_token)
     if not await is_participant_actionable(doc, p):
-        raise HTTPException(
-            403, "It's not your turn to sign yet, or the workflow has closed."
-        )
+        raise HTTPException(409, _participant_action_error(doc, p))
 
     # Block signing if this participant still has unresolved comments they
     # authored — they must remove them before submitting.

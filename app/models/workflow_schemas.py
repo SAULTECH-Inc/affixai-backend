@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from app.db.models.document import RoutingMode, RoutingStatus
 from app.db.models.document_participant import ParticipantRole, ParticipantStatus
 from app.db.models.document_signing_target import SigningTargetKind
+from app.models.document_schemas import PlacementDto
 
 
 class SendForSignatureDto(BaseModel):
@@ -75,6 +76,17 @@ class WorkflowStatusOut(BaseModel):
     is_expired: bool
     next_actor_email: str | None = None
     next_actor_id: UUID | None = None
+
+
+class ParticipantSigningDraftIn(BaseModel):
+    """Placement editor state a participant can resume before signing."""
+
+    placements: list[PlacementDto] = Field(default_factory=list, max_length=500)
+
+
+class ParticipantSigningDraftOut(BaseModel):
+    placements: list[PlacementDto] = Field(default_factory=list)
+    saved_at: datetime | None = None
 
 
 # --- Guest-token views (no JWT auth; the token IS the credential) ----------

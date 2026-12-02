@@ -26,6 +26,7 @@ from app.common.services.auto_affix import (
     get_user_default_signature,
     get_user_vault_dict,
 )
+from app.common.services.signature_processing import remove_signature_background
 
 
 PlacementKind = Literal[
@@ -501,6 +502,19 @@ async def restamp_pdf(
     sig_pair = await get_user_default_signature(user_id)
     photo_bytes = await get_user_default_photo(user_id)
     sig_bytes = sig_pair[0] if sig_pair else None
+    if sig_bytes:
+        # Older signatures may have been saved before uploads were normalized,
+        # or background removal may have been skipped at upload time. Clean the
+        # default once at stamp time so its paper/white matte stays transparent
+        # over document lines. Already-transparent signatures are preserved by
+        # remove_signature_background's alpha check.
+        try:
+            transparent_sig = remove_signature_background(sig_bytes)
+            if transparent_sig is not None:
+                sig_bytes = transparent_sig
+        except Exception as exc:
+            # Keep signing available if an unusual legacy image cannot be read.
+            logger.warning(f"signature transparency normalization failed: {exc}")
 
     # Fetched image bytes, keyed by asset_id — the same image used on every
     # page should be fetched once.
