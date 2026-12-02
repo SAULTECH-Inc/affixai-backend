@@ -48,7 +48,8 @@ class RoutingStatus(str, Enum):
     """The workflow state of the document (orthogonal to DocumentStatus,
     which describes the file processing pipeline).
 
-    DRAFT       — owner is still preparing; not visible to participants
+    DRAFT       — owner has not sent the formal workflow; existing invitees
+                  can still save and sign from their invitation
     SENT        — owner clicked "Send for signature"; invites dispatched
     IN_PROGRESS — at least one participant has acted but completion is pending
     COMPLETED   — all signers signed + reviewers approved

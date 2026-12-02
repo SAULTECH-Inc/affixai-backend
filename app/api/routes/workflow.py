@@ -421,7 +421,11 @@ async def _get_user_participant(
 
 
 def _participant_action_error(doc: Document, participant: DocumentParticipant) -> str:
-    if doc.routing_status not in {RoutingStatus.SENT, RoutingStatus.IN_PROGRESS}:
+    if doc.routing_status not in {
+        RoutingStatus.DRAFT,
+        RoutingStatus.SENT,
+        RoutingStatus.IN_PROGRESS,
+    }:
         status_label = doc.routing_status.value.replace("_", " ")
         return (
             f"This signing request is {status_label} and can no longer accept signatures."
@@ -481,7 +485,11 @@ async def save_participant_signing_draft(
 ) -> ParticipantSigningDraftOut:
     """Save a participant's signing placements without signing the document."""
     doc, participant = await _get_user_participant(document_id, user)
-    if doc.routing_status not in {RoutingStatus.SENT, RoutingStatus.IN_PROGRESS}:
+    if doc.routing_status not in {
+        RoutingStatus.DRAFT,
+        RoutingStatus.SENT,
+        RoutingStatus.IN_PROGRESS,
+    }:
         raise HTTPException(409, "This signing request is no longer active.")
     if participant.role not in {ParticipantRole.SIGNER, ParticipantRole.REVIEWER}:
         raise HTTPException(403, "This invitation is view-only.")
