@@ -12,7 +12,7 @@ the columns directly):
 
   Document:
     draft       → sent            (send_for_signature)
-    sent        → in_progress     (any participant acts)
+    draft | sent → in_progress    (first participant signs or approves)
     in_progress → completed       (last required participant acts)
     *           → declined        (any signer declines)
     *           → expired         (lazy check at access)
@@ -23,9 +23,9 @@ the columns directly):
     revoked is a terminal owner-side state and is set on revoke/delete.
 
 Routing modes:
-  * PARALLEL   — every participant gets their invite on send.
+  * PARALLEL   — every participant can act in any order.
   * SEQUENTIAL — only the lowest unfinished sequence_order participant is
-    active. Their email is fired when their turn arrives.
+    allowed to sign. Their email is fired when their turn arrives.
 """
 from __future__ import annotations
 
@@ -160,7 +160,15 @@ async def is_participant_actionable(
 
     Used to gate guest-link sign/decline/approve actions.
     """
-    if doc.routing_status not in {RoutingStatus.SENT, RoutingStatus.IN_PROGRESS}:
+    # Collaboration invites are emailed when participants are added, before
+    # the owner optionally configures a formal routing mode in the workflow
+    # panel. A valid invite is therefore actionable while the document is
+    # still DRAFT; the invited participant's first signature starts the flow.
+    if doc.routing_status not in {
+        RoutingStatus.DRAFT,
+        RoutingStatus.SENT,
+        RoutingStatus.IN_PROGRESS,
+    }:
         return False
     if not _requires_sign(participant.role):
         # Viewers can always view but never "act" — caller's responsibility
@@ -226,7 +234,7 @@ async def mark_viewed(
     if participant.status == ParticipantStatus.INVITED:
         participant.status = ParticipantStatus.VIEWED
     await participant.save()
-    # Owner-side state: any view bumps the doc from SENT to IN_PROGRESS.
+    # Owner-side state: any view bumps a sent workflow to IN_PROGRESS.
     if doc.routing_status == RoutingStatus.SENT:
         doc.routing_status = RoutingStatus.IN_PROGRESS
         await doc.save()
@@ -256,8 +264,10 @@ async def record_signature(
         participant.first_viewed_at = participant.completed_at
     await participant.save()
 
-    if doc.routing_status == RoutingStatus.SENT:
+    if doc.routing_status in {RoutingStatus.DRAFT, RoutingStatus.SENT}:
         doc.routing_status = RoutingStatus.IN_PROGRESS
+        doc.sent_at = doc.sent_at or _utc_now()
+        doc.status = DocumentStatus.PENDING_SIGNATURE
 
     snap = await snapshot(doc)
     if snap.is_complete:
