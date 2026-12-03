@@ -11,7 +11,7 @@ import json
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from loguru import logger
 
 from app.common.deps import get_current_user
@@ -49,7 +49,7 @@ from app.db.models.document_signing_target import (
 from app.db.models.user import User
 from app.common.services.manual_stamp import Placement, restamp_pdf
 from app.models.auth_schemas import MessageOut
-from app.models.document_schemas import PlacementDto
+from app.models.document_schemas import AssetOut, PlacementDto
 from app.models.workflow_schemas import (
     DeclineDto,
     GuestCommentCreateDto,
@@ -524,6 +524,135 @@ async def save_participant_signing_draft(
     )
 
 
+_PARTICIPANT_ASSET_MAX_BYTES = 10 * 1024 * 1024
+_PARTICIPANT_ASSET_MAX_PER_DOCUMENT = 50
+_PARTICIPANT_IMAGE_TYPES = (
+    (b"\x89PNG\r\n\x1a\n", "image/png", "png"),
+    (b"\xff\xd8\xff", "image/jpeg", "jpg"),
+    (b"GIF87a", "image/gif", "gif"),
+    (b"GIF89a", "image/gif", "gif"),
+    (b"BM", "image/bmp", "bmp"),
+)
+
+
+def _participant_document_assets(doc: Document) -> dict[str, dict]:
+    metadata = doc.metadata if isinstance(doc.metadata, dict) else {}
+    assets = metadata.get("assets") or {}
+    return assets if isinstance(assets, dict) else {}
+
+
+def _ensure_participant_can_upload_asset(
+    doc: Document, participant: DocumentParticipant
+) -> None:
+    if doc.routing_status not in {
+        RoutingStatus.DRAFT,
+        RoutingStatus.SENT,
+        RoutingStatus.IN_PROGRESS,
+    }:
+        raise HTTPException(409, "This signing request is no longer active.")
+    if participant.role not in {ParticipantRole.SIGNER, ParticipantRole.REVIEWER}:
+        raise HTTPException(403, "This invitation is view-only.")
+    if participant.status in {
+        ParticipantStatus.SIGNED,
+        ParticipantStatus.APPROVED,
+        ParticipantStatus.DECLINED,
+        ParticipantStatus.REVOKED,
+    }:
+        raise HTTPException(409, "Your part of this signing request is already complete.")
+
+
+@owner_router.post(
+    "/{document_id}/participant-assets", response_model=AssetOut
+)
+async def upload_participant_document_asset(
+    document_id: UUID,
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+) -> AssetOut:
+    """Let an active signer attach an image to their saved signing draft."""
+    doc, participant = await _get_user_participant(document_id, user)
+    _ensure_participant_can_upload_asset(doc, participant)
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(400, "Empty file")
+    if len(content) > _PARTICIPANT_ASSET_MAX_BYTES:
+        raise HTTPException(413, "Images must be 10MB or smaller.")
+
+    image_type = next(
+        (entry for entry in _PARTICIPANT_IMAGE_TYPES if content.startswith(entry[0])),
+        None,
+    )
+    if not image_type:
+        raise HTTPException(400, "Unsupported image. Use PNG, JPEG, GIF or BMP.")
+    _, mime_type, extension = image_type
+
+    width = height = None
+    try:
+        from PIL import Image as PILImage
+
+        with PILImage.open(io.BytesIO(content)) as image:
+            width, height = image.size
+            image.verify()
+    except Exception as exc:
+        raise HTTPException(400, "That image could not be read.") from exc
+
+    existing = _participant_document_assets(doc)
+    if len(existing) >= _PARTICIPANT_ASSET_MAX_PER_DOCUMENT:
+        raise HTTPException(400, "This document already has 50 images.")
+
+    stored = storage_save(content, f"asset.{extension}", folder="assets")
+    asset_id = uuid4().hex
+    metadata = dict(doc.metadata) if isinstance(doc.metadata, dict) else {}
+    assets = dict(metadata.get("assets") or {})
+    assets[asset_id] = {
+        "url": stored["url"],
+        "mime_type": mime_type,
+        "size": len(content),
+        "width": width,
+        "height": height,
+    }
+    doc.metadata = {**metadata, "assets": assets}
+    await doc.save()
+
+    return AssetOut(
+        asset_id=asset_id,
+        mime_type=mime_type,
+        size=len(content),
+        width=width,
+        height=height,
+    )
+
+
+@owner_router.get("/{document_id}/participant-assets/{asset_id}")
+async def get_participant_document_asset(
+    document_id: UUID,
+    asset_id: str,
+    user: User = Depends(get_current_user),
+) -> Response:
+    """Serve an attached image only to an authenticated document participant."""
+    _, participant = await _get_user_participant(document_id, user)
+    if participant.status == ParticipantStatus.REVOKED:
+        raise HTTPException(403, "This invitation has been revoked.")
+
+    doc = await Document.get_or_none(id=document_id, deleted_at=None)
+    entry = _participant_document_assets(doc).get(asset_id) if doc else None
+    if not isinstance(entry, dict) or not entry.get("url"):
+        raise HTTPException(404, "Asset not found")
+
+    try:
+        data = await fetch_file_bytes(entry["url"])
+    except Exception as exc:
+        logger.warning(f"participant asset {asset_id} read failed: {exc}")
+        raise HTTPException(404, "Asset file is unavailable") from exc
+
+    return Response(
+        content=data,
+        media_type=entry.get("mime_type") or "application/octet-stream",
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
 @owner_router.post("/{document_id}/participant-sign", response_model=WorkflowStatusOut)
 async def participant_sign(
     document_id: UUID,
@@ -591,11 +720,31 @@ async def participant_sign(
                 bold=pl.bold,
                 italic=pl.italic,
                 color=pl.color,
+                asset_id=pl.asset_id,
+                url=pl.url,
+                html=pl.html,
+                rows=pl.rows,
+                header=pl.header,
+                col_widths=pl.col_widths,
+                border_color=pl.border_color,
+                fill_color=pl.fill_color,
+                stroke_width=pl.stroke_width,
+                shape_type=pl.shape_type,
+                align=pl.align,
+                keep_proportion=pl.keep_proportion,
             )
             for pl in placement_dtos
         ]
 
-        stamped_bytes, outcome = await restamp_pdf(pdf_bytes, placement_objs, user.id)
+        stored_assets = _participant_document_assets(doc)
+        assets = {
+            asset_id: entry["url"]
+            for asset_id, entry in stored_assets.items()
+            if isinstance(entry, dict) and entry.get("url")
+        }
+        stamped_bytes, outcome = await restamp_pdf(
+            pdf_bytes, placement_objs, user.id, assets=assets
+        )
         if outcome.failed:
             raise HTTPException(
                 400,

@@ -32,7 +32,7 @@ from app.common.services.signature_processing import remove_signature_background
 PlacementKind = Literal[
     "text", "number", "date", "time", "initials", "signature", "photo",
     # Phase 2 authoring kinds.
-    "image", "link", "richtext", "table",
+    "image", "link", "richtext", "table", "line", "shape",
 ]
 _TEXTUAL_KINDS = {"text", "number", "date", "time", "initials"}
 
@@ -70,12 +70,15 @@ class Placement:
     header: bool = True                  # kind="table" — style the first row
     col_widths: list[float] | None = None  # kind="table" — relative weights
     border_color: str = "#333333"        # kind="table"
+    fill_color: str | None = None        # kind="shape", transparent when None
+    stroke_width: float = 1.5            # kind="line" / "shape"
+    shape_type: str = "rectangle"        # kind="shape"
     align: str = "left"                  # richtext/table text alignment
     keep_proportion: bool = True         # kind="image"
 
 
 # Kinds that render into a rectangle and therefore need a sane width/height.
-_BOX_KINDS = {"signature", "photo", "image", "link", "richtext", "table"}
+_BOX_KINDS = {"signature", "photo", "image", "link", "richtext", "table", "line", "shape"}
 
 # Alignment values we accept from the client, mapped to CSS.
 _ALIGNMENTS = {"left", "right", "center", "justify"}
@@ -304,7 +307,7 @@ def _dedup_placements(placements: list[Placement], *, threshold: float = 30.0) -
             and abs(q.x - p.x) < threshold
             and abs(q.y - p.y) < threshold
             for q in kept
-        ):
+        ) and p.kind not in {"line", "shape", "table", "richtext", "link"}:
             continue
         kept.append(p)
     return list(reversed(kept))
@@ -731,6 +734,54 @@ async def restamp_pdf(
                     continue
                 if overflowed:
                     outcome.overflowed.append(p.page)
+                outcome.placed += 1
+
+            elif p.kind == "line":
+                stroke_width = max(0.5, min(p.stroke_width, 20.0))
+                box_width = max(1.0, min(p.width, page_w - 4.0))
+                box_height = max(stroke_width, min(p.height, page_h - 4.0))
+                cx, cy = _clamp_to_page(
+                    p.x, p.y, box_width, box_height, page_w, page_h
+                )
+                page.draw_line(
+                    (cx, cy + box_height / 2),
+                    (cx + box_width, cy + box_height / 2),
+                    color=parse_color(p.color),
+                    width=stroke_width,
+                )
+                outcome.placed += 1
+
+            elif p.kind == "shape":
+                box_width = max(1.0, min(p.width, page_w - 4.0))
+                box_height = max(1.0, min(p.height, page_h - 4.0))
+                cx, cy = _clamp_to_page(
+                    p.x, p.y, box_width, box_height, page_w, page_h
+                )
+                rect = fitz.Rect(cx, cy, cx + box_width, cy + box_height)
+                stroke = parse_color(p.color)
+                fill = parse_color(p.fill_color) if p.fill_color else None
+                stroke_width = max(0.5, min(p.stroke_width, 20.0))
+                if p.shape_type == "ellipse":
+                    page.draw_oval(
+                        rect, color=stroke, fill=fill, width=stroke_width
+                    )
+                elif p.shape_type == "triangle":
+                    points = [
+                        fitz.Point(rect.x0 + rect.width / 2, rect.y0),
+                        fitz.Point(rect.x1, rect.y1),
+                        fitz.Point(rect.x0, rect.y1),
+                    ]
+                    page.draw_polyline(
+                        points,
+                        color=stroke,
+                        fill=fill,
+                        width=stroke_width,
+                        closePath=True,
+                    )
+                else:
+                    page.draw_rect(
+                        rect, color=stroke, fill=fill, width=stroke_width
+                    )
                 outcome.placed += 1
 
             else:
