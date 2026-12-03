@@ -1,9 +1,9 @@
-"""Structured, best-effort PDF editing helpers.
+"""PDF editor helpers that retain source page layout during text editing.
 
-PDF pages store positioned glyphs instead of semantic paragraphs. We therefore
-reconstruct a Word-like document model with pdf2docx, expose that model as safe
-HTML for the editor, and reflow the edited structure into a new PDF. The
-uploaded PDF remains the source document and is never modified in place.
+PDF pages store positioned glyphs instead of semantic paragraphs. The editor
+keeps the original pages as a visual canvas, adds positioned editable text
+spans, and overlays those edits when exporting. Legacy unpositioned drafts can
+still use the reflow renderer. The uploaded PDF is never modified in place.
 """
 from __future__ import annotations
 
@@ -103,41 +103,186 @@ def _docx_paragraph_html(paragraph: Any, document: Any) -> str:
     return f"<{tag}{style_attr}>{text}</{tag}>"
 
 
-def pdf_to_editor_html(pdf_bytes: bytes) -> str:
-    """Reconstruct a PDF as editable HTML using pdf2docx + python-docx."""
-    from docx import Document as DocxDocument
-    from docx.oxml.table import CT_Tbl
-    from docx.oxml.text.paragraph import CT_P
-    from docx.table import Table
-    from docx.text.paragraph import Paragraph
+def _hex_color(rgb: tuple[int, int, int]) -> str:
+    return "#" + "".join(f"{max(0, min(255, channel)):02x}" for channel in rgb)
 
-    from app.common.services.document_processing import pdf_to_docx
 
-    converted = pdf_to_docx(pdf_bytes)
-    document = DocxDocument(io.BytesIO(converted))
-    blocks: list[str] = []
-    for child in document.element.body.iterchildren():
-        if isinstance(child, CT_P):
-            blocks.append(_docx_paragraph_html(Paragraph(child, document), document))
-        elif isinstance(child, CT_Tbl):
-            table = Table(child, document)
-            rows: list[str] = []
-            for row_index, row in enumerate(table.rows):
-                cells = []
-                for cell in row.cells:
-                    cell_html = "".join(
-                        _docx_paragraph_html(paragraph, document)
-                        for paragraph in cell.paragraphs
+def _pdf_rgb(color: int) -> str:
+    value = int(color or 0)
+    return f"#{(value >> 16) & 255:02x}{(value >> 8) & 255:02x}{value & 255:02x}"
+
+
+def _sample_page_background(pixmap: Any, bbox: tuple[float, float, float, float], scale_x: float, scale_y: float) -> str:
+    x0, y0, x1, y1 = bbox
+    middle_x = (x0 + x1) / 2
+    middle_y = (y0 + y1) / 2
+    distance = 2.5
+    points = (
+        (x0 - distance, middle_y), (x1 + distance, middle_y),
+        (middle_x, y0 - distance), (middle_x, y1 + distance),
+        (x0 - distance, y0 - distance), (x1 + distance, y0 - distance),
+        (x0 - distance, y1 + distance), (x1 + distance, y1 + distance),
+    )
+    colors: list[tuple[int, int, int]] = []
+    for x, y in points:
+        px = max(0, min(pixmap.width - 1, int(x * scale_x)))
+        py = max(0, min(pixmap.height - 1, int(y * scale_y)))
+        try:
+            sample = pixmap.pixel(px, py)
+            rgb = tuple(int(channel) for channel in sample[:3])
+            if len(rgb) == 3:
+                colors.append(rgb)
+        except Exception:
+            continue
+    if not colors:
+        return "#ffffff"
+    # The median ignores a dark text antialiasing pixel if a tight glyph box
+    # leaves one of the samples on the edge of the source glyph.
+    return _hex_color(tuple(sorted(color[i] for color in colors)[len(colors) // 2] for i in range(3)))
+
+
+def _position_percent(value: float, total: float) -> str:
+    return f"{max(0.0, min(100.0, value / max(1.0, total) * 100.0)):.4f}%"
+
+
+def _font_family(font_name: str) -> str:
+    name = (font_name or "").lower()
+    if any(token in name for token in ("courier", "mono", "consol")):
+        return "monospace"
+    if any(token in name for token in ("times", "serif", "georgia", "garamond")):
+        return "Georgia"
+    return "Arial"
+
+
+def _positioned_page_html(page: Any, page_index: int, pixmap: Any, source_has_text: bool) -> str:
+    import fitz
+
+    page_width = float(page.rect.width)
+    page_height = float(page.rect.height)
+    width = max(1.0, page_width)
+    height = max(1.0, page_height)
+    scale_x = pixmap.width / width
+    scale_y = pixmap.height / height
+    image_bytes = pixmap.tobytes("jpg", jpg_quality=88)
+    image_src = "data:image/jpeg;base64," + base64.b64encode(image_bytes).decode("ascii")
+    page_style = (
+        "position:relative;width:100%;aspect-ratio:" + f"{page_width:.3f}/{page_height:.3f}"
+        + ";container-type:inline-size;overflow:hidden;background-color:#ffffff;margin-bottom:12px"
+    )
+    image = (
+        '<img data-pdf-background="1"'
+        + (' data-pdf-ocr="1"' if not source_has_text else '')
+        + ' data-pdf-page-index="' + str(page_index) + '" src="' + image_src
+        + '" alt="" contenteditable="false" style="position:absolute;left:0;top:0;width:100%;height:100%;object-fit:fill;pointer-events:none;user-select:none;z-index:0" />'
+    )
+    masks: list[str] = []
+    texts: list[str] = []
+    if source_has_text:
+        for block in page.get_text("dict", sort=False).get("blocks", []):
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    text = str(span.get("text") or "")
+                    if not text.strip():
+                        continue
+                    source_bbox = tuple(float(value) for value in span.get("bbox", (0, 0, 0, 0)))
+                    if len(source_bbox) != 4:
+                        continue
+                    x0, y0, x1, y1 = source_bbox
+                    # Include a tiny margin so the mask also covers antialiased
+                    # edge pixels without swallowing nearby rules or text.
+                    rect = fitz.Rect(
+                        max(0.0, x0 - 0.65),
+                        max(0.0, y0 - 0.45),
+                        min(page_width, x1 + 0.65),
+                        min(page_height, y1 + 0.5),
                     )
-                    cells.append(f"<td>{cell_html or '<p><br></p>'}</td>")
-                rows.append(f"<tr>{''.join(cells)}</tr>")
-            blocks.append(f"<table><tbody>{''.join(rows)}</tbody></table>")
+                    if rect.is_empty or rect.width <= 0 or rect.height <= 0:
+                        continue
+                    bbox_value = ",".join(f"{value:.3f}" for value in (rect.x0, rect.y0, rect.x1, rect.y1))
+                    bg = _sample_page_background(pixmap, source_bbox, scale_x, scale_y)
+                    color = _pdf_rgb(int(span.get("color") or 0))
+                    font = _font_family(str(span.get("font") or ""))
+                    size = max(3.0, min(144.0, float(span.get("size") or 10.0)))
+                    flags = int(span.get("flags") or 0)
+                    bold = bool(flags & 16)
+                    italic = bool(flags & 2)
+                    origin = span.get("origin", (x0, y1 - size * 0.2))
+                    origin_x = max(0.0, min(page_width, float(origin[0])))
+                    origin_y = max(0.0, min(page_height, float(origin[1])))
+                    css_left = _position_percent(rect.x0, width)
+                    css_top = _position_percent(rect.y0, height)
+                    css_width = _position_percent(rect.width, width)
+                    css_height = _position_percent(rect.height, height)
+                    mask_style = (
+                        "position:absolute;left:" + css_left + ";top:" + css_top
+                        + ";width:" + css_width + ";height:" + css_height
+                        + ";background-color:" + bg + ";z-index:1"
+                    )
+                    masks.append(
+                        '<span data-pdf-mask="1" data-pdf-page-index="' + str(page_index)
+                        + '" data-pdf-bbox="' + bbox_value + '" data-pdf-bg="' + bg
+                        + '" style="' + mask_style + '"></span>'
+                    )
+                    text_style = (
+                        "position:absolute;left:" + css_left + ";top:" + css_top
+                        + ";width:" + css_width + ";height:" + css_height
+                        + ";display:block;box-sizing:border-box;padding:0;margin:0;line-height:1;white-space:pre;overflow:hidden"
+                        + ";font-size:" + f"{size / width * 100.0:.4f}cqw"
+                        + ";font-family:" + font
+                        + ";font-weight:" + ("700" if bold else "400")
+                        + ";font-style:" + ("italic" if italic else "normal")
+                        + ";color:" + color + ";background-color:" + bg + ";z-index:2"
+                    )
+                    texts.append(
+                        '<span data-pdf-text="1" data-pdf-page-index="' + str(page_index)
+                        + '" data-pdf-bbox="' + bbox_value + '" data-pdf-origin="'
+                        + f"{origin_x:.3f},{origin_y:.3f}" + '" data-pdf-size="' + f"{size:.2f}"
+                        + '" data-pdf-color="' + color + '" data-pdf-bg="' + bg
+                        + '" data-pdf-font="' + font + '" data-pdf-bold="' + ("1" if bold else "0")
+                        + '" data-pdf-italic="' + ("1" if italic else "0")
+                        + '" style="' + text_style + '">' + escape(text) + '</span>'
+                    )
 
-    content = "".join(blocks).strip()
-    if not content:
-        content = "<p><br></p>"
-    return sanitize_editor_html(content)
+    mask_layer = (
+        '<div data-pdf-mask-layer="1" contenteditable="false"'
+        + ' style="position:absolute;left:0;top:0;width:100%;height:100%;z-index:1;pointer-events:none;user-select:none">'
+        + "".join(masks) + '</div>'
+    )
+    text_layer = (
+        '<div data-pdf-text-layer="1" style="position:absolute;left:0;top:0;width:100%;height:100%;z-index:2">'
+        + "".join(texts) + '</div>'
+    )
+    return (
+        '<div data-pdf-page-index="' + str(page_index) + '" data-pdf-page-width="' + f"{page_width:.3f}"
+        + '" data-pdf-page-height="' + f"{page_height:.3f}" + '" style="' + page_style + '">'
+        + image + mask_layer + text_layer + '</div>'
+    )
 
+
+def pdf_to_editor_html(pdf_bytes: bytes) -> str:
+    """Render each source page as a fixed-layout canvas with editable text spans."""
+    import fitz
+
+    pages: list[str] = []
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as document:
+        for page_index, page in enumerate(document):
+            text_spans = [
+                span
+                for block in page.get_text("dict", sort=False).get("blocks", [])
+                if block.get("type") == 0
+                for line in block.get("lines", [])
+                for span in line.get("spans", [])
+                if str(span.get("text") or "").strip()
+            ]
+            pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+            pages.append(_positioned_page_html(page, page_index, pixmap, bool(text_spans)))
+    if not pages:
+        return "<p><br></p>"
+    return sanitize_editor_html(
+        '<div data-pdf-layout="positioned" style="width:100%">' + "".join(pages) + "</div>"
+    )
 
 # Only the structures our editor and PDF renderer understand are retained.
 _ALLOWED_TAGS = {
@@ -150,7 +295,11 @@ _VOID_TAGS = {"br", "hr", "img"}
 _SAFE_STYLE_PROPERTIES = {
     "color", "background-color", "font-family", "font-size", "font-weight",
     "font-style", "text-align", "text-decoration", "width", "height",
-    "vertical-align", "border", "border-color", "border-width",
+    "vertical-align", "border", "border-color", "border-width", "position",
+    "left", "top", "right", "bottom", "aspect-ratio", "container-type",
+    "overflow", "overflow-wrap", "white-space", "line-height", "z-index",
+    "display", "box-sizing", "padding", "margin", "margin-bottom", "object-fit",
+    "pointer-events", "user-select",
 }
 
 
@@ -167,6 +316,31 @@ def _safe_style(raw: str) -> str:
             continue
         declarations.append(f"{key}: {escape(value, quote=True)}")
     return "; ".join(declarations)
+
+
+def _safe_pdf_attribute(key: str, value: str) -> bool:
+    if key in {"data-pdf-background", "data-pdf-ocr", "data-pdf-mask-layer", "data-pdf-text-layer", "data-pdf-mask", "data-pdf-text"}:
+        return value == "1"
+    if key == "data-pdf-layout":
+        return value == "positioned"
+    if key in {"data-pdf-bold", "data-pdf-italic"}:
+        return value in {"0", "1"}
+    if key == "data-pdf-font":
+        return value in {"Arial", "Georgia", "monospace"}
+    if key in {"data-pdf-color", "data-pdf-bg"}:
+        return bool(re.fullmatch(r"#[0-9a-fA-F]{6}", value))
+    if key == "data-pdf-bbox":
+        return bool(re.fullmatch(r"\d{1,5}(?:\.\d{1,4})?(?:,\d{1,5}(?:\.\d{1,4})?){3}", value))
+    if key == "data-pdf-origin":
+        return bool(re.fullmatch(r"\d{1,5}(?:\.\d{1,4})?,\d{1,5}(?:\.\d{1,4})?", value))
+    if key == "data-pdf-page-index":
+        return bool(re.fullmatch(r"\d{1,4}", value))
+    if key in {"data-pdf-page-width", "data-pdf-page-height", "data-pdf-size", "data-pdf-base-size"}:
+        if not re.fullmatch(r"\d{1,5}(?:\.\d{1,4})?", value):
+            return False
+        number = float(value)
+        return 0 < number <= (10000 if key not in {"data-pdf-size", "data-pdf-base-size"} else 300)
+    return False
 
 
 class _SafeHtmlParser(HTMLParser):
@@ -207,6 +381,10 @@ class _SafeHtmlParser(HTMLParser):
                     safe_attrs.append(f'{key}="{escape(value, quote=True)}"')
             elif tag == "a" and key == "href" and value.lower().startswith(("https://", "http://", "mailto:")):
                 safe_attrs.append(f'href="{escape(value, quote=True)}"')
+            elif key == "contenteditable" and value.lower() == "false":
+                safe_attrs.append('contenteditable="false"')
+            elif key.startswith("data-pdf-") and _safe_pdf_attribute(key, value):
+                safe_attrs.append(f'{key}="{escape(value, quote=True)}"')
         attr_text = " " + " ".join(safe_attrs) if safe_attrs else ""
         if tag in _VOID_TAGS:
             self.output.append(f"<{tag}{attr_text}>")
@@ -466,9 +644,135 @@ def _node_flowables(node: _Node, styles: dict[str, Any], max_width: float) -> li
     return [item for child in node.children if isinstance(child, _Node) for item in _node_flowables(child, styles, max_width)]
 
 
+def _walk_nodes(node: _Node):
+    for child in node.children:
+        if isinstance(child, _Node):
+            yield child
+            yield from _walk_nodes(child)
+
+
+def _positioned_layout_present(root: _Node) -> bool:
+    return any(node.attrs.get("data-pdf-layout") == "positioned" for node in _walk_nodes(root))
+
+
+def _parse_pdf_bbox(value: str):
+    import fitz
+
+    try:
+        parts = [float(part) for part in value.split(",")]
+        if len(parts) != 4 or not all(__import__("math").isfinite(part) for part in parts):
+            return None
+        rect = fitz.Rect(parts)
+        if rect.is_empty or rect.width <= 0 or rect.height <= 0:
+            return None
+        return rect
+    except (TypeError, ValueError):
+        return None
+
+
+def _pdf_font_name(node: _Node) -> str:
+    family = node.attrs.get("data-pdf-font", "Arial")
+    bold = node.attrs.get("data-pdf-bold") == "1" or any(child.tag in {"b", "strong"} for child in _walk_nodes(node))
+    italic = node.attrs.get("data-pdf-italic") == "1" or any(child.tag in {"i", "em"} for child in _walk_nodes(node))
+    variants = {
+        "helv": ("helv", "hebo", "heit", "hebi"),
+        "tiro": ("tiro", "tibo", "tiit", "tibi"),
+        "cour": ("cour", "cobo", "coit", "cobi"),
+    }
+    base = "cour" if family == "monospace" else "tiro" if family == "Georgia" else "helv"
+    variant_index = (1 if bold else 0) + (2 if italic else 0)
+    return variants[base][variant_index]
+
+
+def _pdf_color(value: str, fallback: tuple[float, float, float]):
+    match = re.fullmatch(r"#([0-9a-fA-F]{6})", value or "")
+    if not match:
+        return fallback
+    raw = match.group(1)
+    return tuple(int(raw[index:index + 2], 16) / 255 for index in (0, 2, 4))
+
+
+def _positioned_editor_html_to_pdf(root: _Node, source_pdf: bytes) -> bytes:
+    import fitz
+
+    with fitz.open(stream=source_pdf, filetype="pdf") as document:
+        masks: list[tuple[int, Any, str]] = []
+        text_items: list[tuple[int, _Node, Any]] = []
+        for node in _walk_nodes(root):
+            if node.attrs.get("data-pdf-mask") == "1":
+                page_index = int(node.attrs.get("data-pdf-page-index", "-1"))
+                bbox = _parse_pdf_bbox(node.attrs.get("data-pdf-bbox", ""))
+                if 0 <= page_index < len(document) and bbox is not None:
+                    masks.append((page_index, bbox, node.attrs.get("data-pdf-bg", "#ffffff")))
+            elif node.attrs.get("data-pdf-text") == "1":
+                page_index = int(node.attrs.get("data-pdf-page-index", "-1"))
+                bbox = _parse_pdf_bbox(node.attrs.get("data-pdf-bbox", ""))
+                if 0 <= page_index < len(document) and bbox is not None:
+                    text_items.append((page_index, node, bbox))
+
+        for page_index, bbox, background in masks:
+            page = document[page_index]
+            page.draw_rect(
+                bbox,
+                color=None,
+                fill=_pdf_color(background, (1, 1, 1)),
+                width=0,
+                overlay=True,
+            )
+
+        for page_index, node, bbox in text_items:
+            text = _node_plain_text(node)
+            if not text.strip():
+                continue
+            page = document[page_index]
+            font_name = _pdf_font_name(node)
+            try:
+                font_size = max(3.0, min(144.0, float(node.attrs.get("data-pdf-size", "10"))))
+            except ValueError:
+                font_size = 10.0
+            color = _pdf_color(node.attrs.get("data-pdf-color", ""), (0.12, 0.14, 0.17))
+            try:
+                origin_x, origin_y = (float(value) for value in node.attrs.get("data-pdf-origin", "").split(","))
+            except (ValueError, TypeError):
+                origin_x, origin_y = bbox.x0, bbox.y1 - font_size * 0.2
+            origin_x = max(0.0, min(float(page.rect.width), origin_x))
+            origin_y = max(0.0, min(float(page.rect.height), origin_y))
+            try:
+                measured = fitz.get_text_length(text, fontname=font_name, fontsize=font_size)
+                if measured > bbox.width > 0:
+                    font_size = max(3.0, font_size * bbox.width / measured * 0.97)
+                page.insert_text(
+                    (origin_x, origin_y),
+                    text,
+                    fontname=font_name,
+                    fontsize=font_size,
+                    color=color,
+                    lineheight=1.0,
+                    overlay=True,
+                )
+            except Exception:
+                # Keep the page exportable if a particular font or character
+                # cannot be encoded by a built-in PDF font.
+                safe_text = text.encode("latin-1", "replace").decode("latin-1")
+                page.insert_text(
+                    (origin_x, origin_y), safe_text, fontname="helv", fontsize=font_size,
+                    color=color, lineheight=1.0, overlay=True,
+                )
+
+        return document.tobytes(garbage=4, deflate=True)
+
+
 def editor_html_to_pdf(html: str, source_pdf: bytes) -> bytes:
-    """Reflow safe editor HTML into a new PDF using the source page size."""
+    """Export positioned edits over the unchanged source pages, or reflow legacy HTML."""
     from pathlib import Path
+
+    safe_html = sanitize_editor_html(html)
+    parser = _TreeParser()
+    parser.feed(safe_html)
+    parser.close()
+    if _positioned_layout_present(parser.root):
+        return _positioned_editor_html_to_pdf(parser.root, source_pdf)
+
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_LEFT
     from reportlab.lib.pagesizes import LETTER
@@ -476,11 +780,6 @@ def editor_html_to_pdf(html: str, source_pdf: bytes) -> bytes:
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
     from reportlab.platypus import SimpleDocTemplate
-
-    safe_html = sanitize_editor_html(html)
-    parser = _TreeParser()
-    parser.feed(safe_html)
-    parser.close()
 
     try:
         import fitz
