@@ -31,6 +31,7 @@ from app.common.services.email_service import (
 )
 from app.common.services.local_storage import (
     save_bytes as local_save_bytes,
+    delete as local_delete,
     fetch_file_bytes,
     serve_file,
 )
@@ -117,35 +118,55 @@ async def create_pdf_editor_document(
     original_name = (file.filename or "document.pdf").strip()[:512]
     if not original_name.lower().endswith(".pdf"):
         original_name = f"{original_name}.pdf"
-    storage = s3_service()
-    source = storage.upload_file(
-        content, original_name, "application/pdf", folder="pdf-editor-originals"
-    )
-    editable = storage.upload_file(
-        editor_html.encode("utf-8"),
-        "content.html",
-        "text/html; charset=utf-8",
-        folder="pdf-editor-content",
-    )
-    doc = await Document.create(
-        user_id=user.id,
-        file_name=source["key"],
-        original_file_name=original_name,
-        file_url=source["key"],
-        file_mime_type="application/pdf",
-        file_size=len(content),
-        document_type=DocumentType.OTHER,
-        status=DocumentStatus.DRAFT,
-        processing_mode=ProcessingMode.MANUAL,
-        field_placements=[],
-        metadata={
-            "purpose": "pdf_edit",
-            "page_count": page_count,
-            "editor_content_key": editable["key"],
-            "editor_content_url": editable["url"],
-            "editor_saved_at": datetime.now(timezone.utc).isoformat(),
-        },
-    )
+    source: dict[str, str] | None = None
+    editable: dict[str, str] | None = None
+    try:
+        source = local_save_bytes(content, original_name, folder="pdf-editor-originals")
+        editable = local_save_bytes(
+            editor_html.encode("utf-8"),
+            "content.html",
+            folder="pdf-editor-content",
+        )
+    except Exception as exc:
+        logger.exception("PDF editor storage upload failed")
+        if source and source.get("key"):
+            try:
+                local_delete(source["key"])
+            except Exception:
+                logger.warning("Could not clean up the original after PDF editor upload failed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PDF storage is temporarily unavailable. Please try again shortly.",
+        ) from exc
+    assert source is not None and editable is not None
+    try:
+        doc = await Document.create(
+            user_id=user.id,
+            file_name=source["key"],
+            original_file_name=original_name,
+            file_url=source["url"],
+            file_mime_type="application/pdf",
+            file_size=len(content),
+            document_type=DocumentType.OTHER,
+            status=DocumentStatus.DRAFT,
+            processing_mode=ProcessingMode.MANUAL,
+            field_placements=[],
+            metadata={
+                "purpose": "pdf_edit",
+                "page_count": page_count,
+                "editor_content_key": editable["key"],
+                "editor_content_url": editable["url"],
+                "editor_saved_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+    except Exception:
+        for stored_file in (editable, source):
+            if stored_file and stored_file.get("key"):
+                try:
+                    local_delete(stored_file["key"])
+                except Exception:
+                    logger.warning("Could not clean up PDF editor assets after draft creation failed")
+        raise
     await log_audit(
         user_id=user.id,
         action=AuditAction.DOCUMENT_UPLOADED,
@@ -1378,15 +1399,9 @@ async def stream_document_original(
     )
 
 
-async def _read_editor_storage(key: str) -> bytes:
-    """Read an object from the configured S3 bucket using a short-lived URL."""
-    import httpx
-
-    url = s3_service().get_presigned_url(key, expires_in=300)
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-        response = await client.get(url)
-        response.raise_for_status()
-        return response.content
+async def _read_editor_storage(url: str) -> bytes:
+    """Read a draft asset through the application's configured file storage."""
+    return await fetch_file_bytes(url)
 
 
 def _pdf_editor_metadata(doc: Document) -> dict:
@@ -1409,8 +1424,8 @@ async def get_pdf_editor_content(
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
     metadata = _pdf_editor_metadata(doc)
-    key = metadata.get("editor_content_key")
-    if not key:
+    content_url = metadata.get("editor_content_url")
+    if not content_url:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="The editable draft is unavailable. Re-upload the original PDF to start again.",
@@ -1418,7 +1433,7 @@ async def get_pdf_editor_content(
     try:
         from app.common.services.pdf_editor import sanitize_editor_html
 
-        content_html = sanitize_editor_html((await _read_editor_storage(key)).decode("utf-8"))
+        content_html = sanitize_editor_html((await _read_editor_storage(content_url)).decode("utf-8"))
     except Exception as exc:
         logger.exception("PDF editor draft read failed")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="The editable draft could not be loaded.") from exc
@@ -1455,12 +1470,14 @@ async def save_pdf_editor_content(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail="Editable content must be 8 MB or smaller. Reduce image sizes and save again.",
         )
-    stored = s3_service().upload_file(
-        content_bytes,
-        "content.html",
-        "text/html; charset=utf-8",
-        folder="pdf-editor-content",
-    )
+    try:
+        stored = local_save_bytes(content_bytes, "content.html", folder="pdf-editor-content")
+    except Exception as exc:
+        logger.exception("PDF editor draft storage failed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PDF storage is temporarily unavailable. Please try again shortly.",
+        ) from exc
     previous_key = metadata.get("editor_content_key")
     previous_export_key = metadata.get("last_export_key")
     saved_at = datetime.now(timezone.utc)
@@ -1481,12 +1498,12 @@ async def save_pdf_editor_content(
     await doc.save()
     if previous_key and previous_key != stored["key"]:
         try:
-            s3_service().delete_file(previous_key)
+            local_delete(previous_key)
         except Exception as exc:
             logger.warning(f"Could not remove previous PDF editor draft object: {exc}")
     if previous_export_key:
         try:
-            s3_service().delete_file(previous_export_key)
+            local_delete(previous_export_key)
         except Exception as exc:
             logger.warning(f"Could not remove previous PDF editor export: {exc}")
     return PdfEditorContentOut(
@@ -1512,12 +1529,13 @@ async def export_pdf_editor_content(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
     metadata = _pdf_editor_metadata(doc)
     content_key = metadata.get("editor_content_key")
-    if not content_key or not doc.file_name:
+    content_url = metadata.get("editor_content_url")
+    if not content_key or not content_url or not doc.file_url:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Save the editable draft before exporting.")
     try:
         html_bytes, original_pdf = await asyncio.gather(
-            _read_editor_storage(content_key),
-            _read_editor_storage(doc.file_name),
+            _read_editor_storage(content_url),
+            _read_editor_storage(doc.file_url),
         )
         output = await asyncio.to_thread(
             editor_html_to_pdf,
@@ -1536,15 +1554,17 @@ async def export_pdf_editor_content(
     base = (doc.original_file_name or "document").rsplit(".", 1)[0]
     safe_base = re.sub(r'[^A-Za-z0-9._ -]+', "", base).strip(" .-") or "document"
     output_name = f"{safe_base}-edited.pdf"
-    stored = s3_service().upload_file(
-        output,
-        output_name,
-        "application/pdf",
-        folder="pdf-editor-exports",
-    )
+    try:
+        stored = local_save_bytes(output, output_name, folder="pdf-editor-exports")
+    except Exception as exc:
+        logger.exception("PDF editor export storage failed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PDF storage is temporarily unavailable. Please try again shortly.",
+        ) from exc
     exported_at = datetime.now(timezone.utc)
     previous_export_key = metadata.get("last_export_key")
-    doc.completed_file_url = stored["key"]
+    doc.completed_file_url = stored["url"]
     doc.metadata = {
         **metadata,
         "last_exported_at": exported_at.isoformat(),
@@ -1554,7 +1574,7 @@ async def export_pdf_editor_content(
     await doc.save()
     if previous_export_key and previous_export_key != stored["key"]:
         try:
-            s3_service().delete_file(previous_export_key)
+            local_delete(previous_export_key)
         except Exception as exc:
             logger.warning(f"Could not remove previous PDF editor export: {exc}")
     await log_audit(
