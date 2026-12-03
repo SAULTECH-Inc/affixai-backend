@@ -54,6 +54,17 @@ class DownloadUrlOut(BaseModel):
     download_url: str
 
 
+class PdfEditorContentDto(BaseModel):
+    content_html: str = Field(min_length=1, max_length=8 * 1024 * 1024)
+
+
+class PdfEditorContentOut(BaseModel):
+    document_id: UUID
+    content_html: str
+    original_file_name: str
+    saved_at: datetime | None = None
+
+
 class DocumentOut(BaseModel):
     id: UUID
     user_id: UUID | None = None        # null for enterprise-direct documents
@@ -127,11 +138,14 @@ class AutoSignOut(BaseModel):
 
 class PlacementDto(BaseModel):
     """One placement the editor wants stamped onto the PDF."""
-    kind: str = Field(
+    kind: Literal[
+        "text", "number", "date", "time", "initials", "signature", "photo",
+        "image", "link", "richtext", "table", "line", "shape",
+    ] = Field(
         default="text",
         description=(
             "text | number | date | time | initials | signature | photo "
-            "| image | link | richtext | table | line | shape | text_edit"
+            "| image | link | richtext | table | line | shape"
         ),
     )
     page: int = Field(ge=0)
@@ -140,7 +154,6 @@ class PlacementDto(BaseModel):
     # Text-ish placements
     value: str | None = None       # if set, overrides field_name lookup
     field_name: str | None = None  # vault field to pull value from
-    original_text: str | None = Field(default=None, max_length=1000)
     fontsize: float = 10.0
     # Image-ish placements
     width: float = 180.0
@@ -164,7 +177,11 @@ class PlacementDto(BaseModel):
     border_color: str = "#333333"
     fill_color: str | None = None
     stroke_width: float = Field(default=1.5, ge=0.5, le=20.0)
-    shape_type: Literal["rectangle", "ellipse", "triangle"] = "rectangle"
+    line_type: Literal["solid", "dashed", "dotted", "arrow", "double_arrow"] = "solid"
+    line_direction: Literal["horizontal", "vertical", "diagonal"] = "horizontal"
+    shape_type: Literal[
+        "rectangle", "ellipse", "triangle", "diamond", "pentagon", "hexagon", "star",
+    ] = "rectangle"
     align: str = Field(default="left", description="left | right | center | justify")
     keep_proportion: bool = True
 

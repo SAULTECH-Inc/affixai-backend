@@ -30,7 +30,7 @@ from app.common.services.signature_processing import remove_signature_background
 
 
 PlacementKind = Literal[
-    "text", "number", "date", "time", "initials", "text_edit", "signature", "photo",
+    "text", "number", "date", "time", "initials", "signature", "photo",
     # Phase 2 authoring kinds.
     "image", "link", "richtext", "table", "line", "shape",
 ]
@@ -46,7 +46,6 @@ class Placement:
     # Text fields use these:
     value: str | None = None             # explicit text (overrides field_name lookup)
     field_name: str | None = None        # look up in vault
-    original_text: str | None = None     # kind="text_edit" — selected source text
     fontsize: float = 10.0
     # Image fields use width/height for the rect:
     width: float = 180.0
@@ -73,6 +72,8 @@ class Placement:
     border_color: str = "#333333"        # kind="table"
     fill_color: str | None = None        # kind="shape", transparent when None
     stroke_width: float = 1.5            # kind="line" / "shape"
+    line_type: str = "solid"             # kind="line"
+    line_direction: str = "horizontal"   # kind="line"
     shape_type: str = "rectangle"        # kind="shape"
     align: str = "left"                  # richtext/table text alignment
     keep_proportion: bool = True         # kind="image"
@@ -309,7 +310,7 @@ def _dedup_placements(placements: list[Placement], *, threshold: float = 30.0) -
             and abs(q.y - p.y) < threshold
             for q in kept
         ) and p.kind not in {
-            "line", "shape", "table", "richtext", "link", "text_edit"
+            "line", "shape", "table", "richtext", "link"
         }:
             continue
         kept.append(p)
@@ -559,88 +560,7 @@ async def restamp_pdf(
     if before != len(placements):
         logger.info(f"deduped placements: {before} → {len(placements)}")
 
-    # Replace selected, selectable PDF text before drawing any other
-    # placements. Transparent redactions remove the source glyphs while
-    # retaining vector rules and lines underneath the text.
-    text_edits_by_page: dict[int, list[Placement]] = {}
-    for placement in placements:
-        if placement.kind != "text_edit":
-            continue
-        if placement.page < 0 or placement.page >= page_count:
-            outcome.failed += 1
-            outcome.errors.append(
-                f"text edit on page {placement.page} is out of range ({page_count} pages)"
-            )
-            continue
-
-        page = doc[placement.page]
-        page_w, page_h = page.rect.width, page.rect.height
-        try:
-            if placement.width <= 0 or placement.height <= 0:
-                raise ValueError("selected text area is empty")
-
-            x0 = max(0.0, min(placement.x, page_w))
-            y0 = max(0.0, min(placement.y, page_h))
-            x1 = max(x0, min(placement.x + placement.width, page_w))
-            y1 = max(y0, min(placement.y + placement.height, page_h))
-            rect = fitz.Rect(x0, y0, x1, y1)
-            if rect.is_empty or rect.width < 0.5 or rect.height < 0.5:
-                raise ValueError("selected text area is outside the page")
-
-            # A scanned page can expose an invisible OCR layer for selection,
-            # while its visible words remain pixels in a page image. Avoid
-            # producing a file with both the old image text and new overlay.
-            for image in page.get_image_info(xrefs=True):
-                image_rect = fitz.Rect(image.get("bbox", (0, 0, 0, 0)))
-                overlap = rect & image_rect
-                if not overlap.is_empty and overlap.get_area() >= rect.get_area() * 0.4:
-                    raise ValueError(
-                        "selected text overlaps image content; scanned text cannot be replaced yet"
-                    )
-
-            # Redaction replacement text supports PDF Base-14 fonts only.
-            fontname = (
-                "helv"
-                if is_custom_family(placement.font_family)
-                else resolve_fontname(
-                    placement.font_family,
-                    bold=placement.bold,
-                    italic=placement.italic,
-                )
-            )
-            replacement = (placement.value or "").strip()
-            page.add_redact_annot(
-                rect,
-                text=replacement or None,
-                fontname=fontname,
-                fontsize=max(4.0, min(72.0, placement.fontsize)),
-                align=fitz.TEXT_ALIGN_LEFT,
-                fill=False,
-                text_color=parse_color(placement.color),
-                cross_out=False,
-            )
-            text_edits_by_page.setdefault(placement.page, []).append(placement)
-        except Exception as exc:
-            outcome.failed += 1
-            outcome.errors.append(
-                f"text edit on page {placement.page} could not be prepared: {exc}"
-            )
-
-    for page_index, page_edits in text_edits_by_page.items():
-        try:
-            doc[page_index].apply_redactions(images=0, graphics=0, text=0)
-            outcome.placed += len(page_edits)
-        except Exception as exc:
-            outcome.failed += len(page_edits)
-            outcome.errors.append(
-                f"text edits on page {page_index} could not be applied: {exc}"
-            )
-
     for p in placements:
-        # Already handled in a page batch above so adjacent selections never
-        # cause the de-duplication used for image stamps to drop user edits.
-        if p.kind == "text_edit":
-            continue
         if p.page < 0 or p.page >= page_count:
             outcome.failed += 1
             outcome.errors.append(
@@ -827,12 +747,33 @@ async def restamp_pdf(
                 cx, cy = _clamp_to_page(
                     p.x, p.y, box_width, box_height, page_w, page_h
                 )
+                start, end = {
+                    "vertical": ((cx + box_width / 2, cy), (cx + box_width / 2, cy + box_height)),
+                    "diagonal": ((cx, cy), (cx + box_width, cy + box_height)),
+                }.get(
+                    p.line_direction,
+                    ((cx, cy + box_height / 2), (cx + box_width, cy + box_height / 2)),
+                )
+                dashes = {"dashed": "6 4", "dotted": "1 3"}.get(p.line_type)
                 page.draw_line(
-                    (cx, cy + box_height / 2),
-                    (cx + box_width, cy + box_height / 2),
+                    start,
+                    end,
                     color=parse_color(p.color),
                     width=stroke_width,
+                    dashes=dashes,
+                    lineCap=1 if p.line_type == "dotted" else 0,
                 )
+                if p.line_type in {"arrow", "double_arrow"}:
+                    dx, dy = end[0] - start[0], end[1] - start[1]
+                    length = max(1.0, (dx * dx + dy * dy) ** 0.5)
+                    ux, uy = dx / length, dy / length
+                    head = min(14.0, max(6.0, stroke_width * 4.5), length * 0.25)
+                    half = head * 0.42
+                    for tip in [end] + ([start] if p.line_type == "double_arrow" else []):
+                        base = (tip[0] - ux * head, tip[1] - uy * head) if tip == end else (tip[0] + ux * head, tip[1] + uy * head)
+                        wing_a = (base[0] + uy * half, base[1] - ux * half)
+                        wing_b = (base[0] - uy * half, base[1] + ux * half)
+                        page.draw_polyline([wing_a, tip, wing_b], color=parse_color(p.color), width=stroke_width)
                 outcome.placed += 1
 
             elif p.kind == "shape":
@@ -849,11 +790,23 @@ async def restamp_pdf(
                     page.draw_oval(
                         rect, color=stroke, fill=fill, width=stroke_width
                     )
-                elif p.shape_type == "triangle":
+                elif p.shape_type in {"triangle", "diamond", "pentagon", "hexagon", "star"}:
+                    if p.shape_type == "triangle":
+                        fractions = [(0.5, 0.02), (0.98, 0.96), (0.02, 0.96)]
+                    elif p.shape_type == "diamond":
+                        fractions = [(0.5, 0.02), (0.98, 0.5), (0.5, 0.98), (0.02, 0.5)]
+                    else:
+                        import math
+
+                        count = 10 if p.shape_type == "star" else (5 if p.shape_type == "pentagon" else 6)
+                        fractions = []
+                        for index in range(count):
+                            angle = -math.pi / 2 + index * 2 * math.pi / count
+                            radius = 0.48 if p.shape_type != "star" or index % 2 == 0 else 0.22
+                            fractions.append((0.5 + math.cos(angle) * radius, 0.5 + math.sin(angle) * radius))
                     points = [
-                        fitz.Point(rect.x0 + rect.width / 2, rect.y0),
-                        fitz.Point(rect.x1, rect.y1),
-                        fitz.Point(rect.x0, rect.y1),
+                        fitz.Point(rect.x0 + rect.width * x, rect.y0 + rect.height * y)
+                        for x, y in fractions
                     ]
                     page.draw_polyline(
                         points,

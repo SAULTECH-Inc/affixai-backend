@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import re
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
@@ -54,6 +55,8 @@ from app.models.document_schemas import (
     PageOpOut,
     PresignedUploadOut,
     ProtectDto,
+    PdfEditorContentDto,
+    PdfEditorContentOut,
     RestampDto,
     RestampOut,
     SaveDraftDto,
@@ -66,6 +69,96 @@ from app.models.document_schemas import (
 )
 
 router = APIRouter()
+
+
+@router.post("/pdf-editor", response_model=PdfEditorContentOut)
+async def create_pdf_editor_document(
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+) -> PdfEditorContentOut:
+    """Create a separate editable draft from an uploaded PDF.
+
+    This path deliberately skips OCR extraction, vault lookup, autofill and
+    signing placements. The source PDF is stored unchanged; the reconstructed
+    HTML is saved as the editor's independent working copy.
+    """
+    from app.common.services.pdf_editor import pdf_to_editor_html
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Choose a PDF to edit.")
+    if len(content) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="PDFs must be 50 MB or smaller.")
+    if not content.startswith(b"%PDF-"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="That file is not a valid PDF.")
+
+    try:
+        import asyncio
+
+        editor_html = await asyncio.to_thread(pdf_to_editor_html, content)
+        if len(editor_html.encode("utf-8")) > 8 * 1024 * 1024:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="This PDF reconstructs to more than 8 MB of editable content. Try a smaller or more text-focused file.",
+            )
+        import fitz
+
+        with fitz.open(stream=content, filetype="pdf") as pdf:
+            page_count = len(pdf)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("PDF editor reconstruction failed")
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="We couldn't reconstruct editable content from this PDF. Try a text-based PDF or export a searchable copy first.",
+        ) from exc
+
+    original_name = (file.filename or "document.pdf").strip()[:512]
+    if not original_name.lower().endswith(".pdf"):
+        original_name = f"{original_name}.pdf"
+    storage = s3_service()
+    source = storage.upload_file(
+        content, original_name, "application/pdf", folder="pdf-editor-originals"
+    )
+    editable = storage.upload_file(
+        editor_html.encode("utf-8"),
+        "content.html",
+        "text/html; charset=utf-8",
+        folder="pdf-editor-content",
+    )
+    doc = await Document.create(
+        user_id=user.id,
+        file_name=source["key"],
+        original_file_name=original_name,
+        file_url=source["key"],
+        file_mime_type="application/pdf",
+        file_size=len(content),
+        document_type=DocumentType.OTHER,
+        status=DocumentStatus.DRAFT,
+        processing_mode=ProcessingMode.MANUAL,
+        field_placements=[],
+        metadata={
+            "purpose": "pdf_edit",
+            "page_count": page_count,
+            "editor_content_key": editable["key"],
+            "editor_content_url": editable["url"],
+            "editor_saved_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    await log_audit(
+        user_id=user.id,
+        action=AuditAction.DOCUMENT_UPLOADED,
+        entity_type="document",
+        entity_id=str(doc.id),
+        description=f"Started PDF content editing: {original_name}",
+    )
+    return PdfEditorContentOut(
+        document_id=doc.id,
+        content_html=editor_html,
+        original_file_name=original_name,
+        saved_at=doc.updated_at,
+    )
 
 
 def _resolve_download_url(target: str, filename: str = "file", expires_in: int = 300) -> str:
@@ -634,6 +727,8 @@ async def stream_document_file(
     # Cloudinary private_download_url redirects route through api.cloudinary.com
     # which does not send CORS headers the browser needs, so a direct redirect
     # causes the frontend fetch to fail. Fetching server-side avoids that.
+    if not target.startswith(("https://", "http://", "local://")):
+        target = _resolve_download_url(target, filename=doc.original_file_name or "document.pdf")
     file_bytes = await fetch_file_bytes(target)
     safe_name = (doc.original_file_name or "document.pdf").replace('"', "")
     return Response(
@@ -1273,10 +1368,209 @@ async def stream_document_original(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="No file available"
         )
+    target = doc.file_url
+    if not target.startswith(("https://", "http://", "local://")):
+        target = _resolve_download_url(target, filename=doc.original_file_name or "document.pdf")
     return serve_file(
-        doc.file_url,
+        target,
         media_type="application/pdf",
         filename=doc.original_file_name or "document.pdf",
+    )
+
+
+async def _read_editor_storage(key: str) -> bytes:
+    """Read an object from the configured S3 bucket using a short-lived URL."""
+    import httpx
+
+    url = s3_service().get_presigned_url(key, expires_in=300)
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+        response = await client.get(url)
+        response.raise_for_status()
+        return response.content
+
+
+def _pdf_editor_metadata(doc: Document) -> dict:
+    metadata = doc.metadata if isinstance(doc.metadata, dict) else {}
+    if metadata.get("purpose") != "pdf_edit":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="This document is not an Edit PDF draft.",
+        )
+    return metadata
+
+
+@router.get("/{document_id}/pdf-editor", response_model=PdfEditorContentOut)
+async def get_pdf_editor_content(
+    document_id: UUID,
+    user: User = Depends(get_current_user),
+) -> PdfEditorContentOut:
+    """Load the independently saved, reflowable content of an Edit PDF draft."""
+    doc = await Document.get_or_none(id=document_id, user_id=user.id, deleted_at=None)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+    metadata = _pdf_editor_metadata(doc)
+    key = metadata.get("editor_content_key")
+    if not key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="The editable draft is unavailable. Re-upload the original PDF to start again.",
+        )
+    try:
+        from app.common.services.pdf_editor import sanitize_editor_html
+
+        content_html = sanitize_editor_html((await _read_editor_storage(key)).decode("utf-8"))
+    except Exception as exc:
+        logger.exception("PDF editor draft read failed")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="The editable draft could not be loaded.") from exc
+    saved_at = None
+    try:
+        saved_at = datetime.fromisoformat(metadata["editor_saved_at"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    return PdfEditorContentOut(
+        document_id=doc.id,
+        content_html=content_html,
+        original_file_name=doc.original_file_name,
+        saved_at=saved_at,
+    )
+
+
+@router.put("/{document_id}/pdf-editor", response_model=PdfEditorContentOut)
+async def save_pdf_editor_content(
+    document_id: UUID,
+    payload: PdfEditorContentDto,
+    user: User = Depends(get_current_user),
+) -> PdfEditorContentOut:
+    """Save editable HTML as a draft without touching the uploaded PDF."""
+    from app.common.services.pdf_editor import sanitize_editor_html
+
+    doc = await Document.get_or_none(id=document_id, user_id=user.id, deleted_at=None)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+    metadata = _pdf_editor_metadata(doc)
+    content_html = sanitize_editor_html(payload.content_html)
+    content_bytes = content_html.encode("utf-8")
+    if len(content_bytes) > 8 * 1024 * 1024:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Editable content must be 8 MB or smaller. Reduce image sizes and save again.",
+        )
+    stored = s3_service().upload_file(
+        content_bytes,
+        "content.html",
+        "text/html; charset=utf-8",
+        folder="pdf-editor-content",
+    )
+    previous_key = metadata.get("editor_content_key")
+    previous_export_key = metadata.get("last_export_key")
+    saved_at = datetime.now(timezone.utc)
+    doc.metadata = {
+        **{
+            key: value
+            for key, value in metadata.items()
+            if key not in {"last_export_key", "last_exported_at"}
+        },
+        "editor_content_key": stored["key"],
+        "editor_content_url": stored["url"],
+        "editor_saved_at": saved_at.isoformat(),
+    }
+    doc.status = DocumentStatus.DRAFT
+    # Saving new content invalidates any earlier exported copy.
+    doc.completed_file_url = None
+    doc.completed_at = None
+    await doc.save()
+    if previous_key and previous_key != stored["key"]:
+        try:
+            s3_service().delete_file(previous_key)
+        except Exception as exc:
+            logger.warning(f"Could not remove previous PDF editor draft object: {exc}")
+    if previous_export_key:
+        try:
+            s3_service().delete_file(previous_export_key)
+        except Exception as exc:
+            logger.warning(f"Could not remove previous PDF editor export: {exc}")
+    return PdfEditorContentOut(
+        document_id=doc.id,
+        content_html=content_html,
+        original_file_name=doc.original_file_name,
+        saved_at=saved_at,
+    )
+
+
+@router.post("/{document_id}/pdf-editor/export")
+async def export_pdf_editor_content(
+    document_id: UUID,
+    user: User = Depends(get_current_user),
+):
+    """Generate and download a reflowed PDF from the saved editable draft."""
+    import asyncio
+
+    from app.common.services.pdf_editor import editor_html_to_pdf
+
+    doc = await Document.get_or_none(id=document_id, user_id=user.id, deleted_at=None)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+    metadata = _pdf_editor_metadata(doc)
+    content_key = metadata.get("editor_content_key")
+    if not content_key or not doc.file_name:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Save the editable draft before exporting.")
+    try:
+        html_bytes, original_pdf = await asyncio.gather(
+            _read_editor_storage(content_key),
+            _read_editor_storage(doc.file_name),
+        )
+        output = await asyncio.to_thread(
+            editor_html_to_pdf,
+            html_bytes.decode("utf-8"),
+            original_pdf,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("PDF editor export failed")
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="We couldn't generate this edited PDF. Try simplifying large images or complex tables, then save again.",
+        ) from exc
+
+    base = (doc.original_file_name or "document").rsplit(".", 1)[0]
+    safe_base = re.sub(r'[^A-Za-z0-9._ -]+', "", base).strip(" .-") or "document"
+    output_name = f"{safe_base}-edited.pdf"
+    stored = s3_service().upload_file(
+        output,
+        output_name,
+        "application/pdf",
+        folder="pdf-editor-exports",
+    )
+    exported_at = datetime.now(timezone.utc)
+    previous_export_key = metadata.get("last_export_key")
+    doc.completed_file_url = stored["key"]
+    doc.metadata = {
+        **metadata,
+        "last_exported_at": exported_at.isoformat(),
+        "last_export_key": stored["key"],
+    }
+    doc.status = DocumentStatus.DRAFT
+    await doc.save()
+    if previous_export_key and previous_export_key != stored["key"]:
+        try:
+            s3_service().delete_file(previous_export_key)
+        except Exception as exc:
+            logger.warning(f"Could not remove previous PDF editor export: {exc}")
+    await log_audit(
+        user_id=user.id,
+        action=AuditAction.DOCUMENT_DOWNLOADED,
+        entity_type="document",
+        entity_id=str(doc.id),
+        description="Exported edited PDF",
+    )
+    return Response(
+        content=output,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{output_name}"',
+            "Access-Control-Expose-Headers": "Content-Disposition",
+        },
     )
 
 
@@ -1308,7 +1602,6 @@ async def restamp_document(
             y=p.y,
             value=p.value,
             field_name=p.field_name,
-            original_text=p.original_text,
             fontsize=p.fontsize,
             width=p.width,
             height=p.height,
@@ -1325,6 +1618,8 @@ async def restamp_document(
             border_color=p.border_color,
             fill_color=p.fill_color,
             stroke_width=p.stroke_width,
+            line_type=p.line_type,
+            line_direction=p.line_direction,
             shape_type=p.shape_type,
             align=p.align,
             keep_proportion=p.keep_proportion,
@@ -1339,9 +1634,7 @@ async def restamp_document(
         pdf_bytes, placements, user.id, assets=assets
     )
 
-    has_content_edits = any(p.kind == "text_edit" for p in payload.placements)
-    output_prefix = "edited" if has_content_edits else "signed"
-    output_name = f"{output_prefix}-{doc.original_file_name or 'document.pdf'}"
+    output_name = f"signed-{doc.original_file_name or 'document.pdf'}"
     stored = local_save_bytes(stamped_bytes, output_name, folder="signed")
 
     doc.completed_file_url = stored["url"]
