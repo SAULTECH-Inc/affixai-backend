@@ -24,12 +24,14 @@ def _cfg() -> None:
 
 
 def _resource_type_for(filename: str) -> str:
-    """PDFs must be stored as 'raw' so Cloudinary delivers them as-is without
-    going through its image transformation pipeline — which requires signed
-    URLs when Strict Transformations is enabled on the account.
-    Everything else uses 'auto' so images are recognised and optimised."""
+    """Files Cloudinary must preserve verbatim use the raw resource type.
+
+    PDFs and HTML drafts are editor data, not transformable images. Keeping
+    both as raw also lets the editor fetch them through signed API URLs when
+    the account restricts direct CDN delivery.
+    """
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    return "raw" if ext == "pdf" else "auto"
+    return "raw" if ext in {"pdf", "html", "htm"} else "auto"
 
 
 def save_bytes(data: bytes, original_file_name: str, folder: str = "documents") -> dict[str, str]:
@@ -114,4 +116,6 @@ def signed_download_url(url: str, filename: str = "file") -> str:
 
 def delete(public_id: str) -> None:
     _cfg()
-    cloudinary.uploader.destroy(public_id, resource_type="auto")
+    ext = public_id.rsplit(".", 1)[-1].lower() if "." in public_id else ""
+    resource_type = "raw" if ext in {"pdf", "html", "htm"} else "auto"
+    cloudinary.uploader.destroy(public_id, resource_type=resource_type)
