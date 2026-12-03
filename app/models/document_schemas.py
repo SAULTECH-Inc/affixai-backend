@@ -63,6 +63,8 @@ class PdfEditorContentOut(BaseModel):
     content_html: str
     original_file_name: str
     saved_at: datetime | None = None
+    layout_migrated: bool = False
+    previous_draft_available: bool = False
 
 
 class DocumentOut(BaseModel):

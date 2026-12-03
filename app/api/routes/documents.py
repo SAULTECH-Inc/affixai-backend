@@ -157,6 +157,7 @@ async def create_pdf_editor_document(
                 "editor_content_key": editable["key"],
                 "editor_content_url": editable["url"],
                 "editor_saved_at": datetime.now(timezone.utc).isoformat(),
+                "editor_layout_version": "positioned",
             },
         )
     except Exception:
@@ -1419,7 +1420,7 @@ async def get_pdf_editor_content(
     document_id: UUID,
     user: User = Depends(get_current_user),
 ) -> PdfEditorContentOut:
-    """Load the independently saved, reflowable content of an Edit PDF draft."""
+    """Load an editable PDF draft, migrating older reflowed drafts to page layout."""
     doc = await Document.get_or_none(id=document_id, user_id=user.id, deleted_at=None)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
@@ -1437,6 +1438,50 @@ async def get_pdf_editor_content(
     except Exception as exc:
         logger.exception("PDF editor draft read failed")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="The editable draft could not be loaded.") from exc
+
+    layout_migrated = False
+    previous_key = metadata.get("legacy_editor_content_key")
+    previous_url = metadata.get("legacy_editor_content_url")
+    editor_layout_version = metadata.get("editor_layout_version")
+    if 'data-pdf-layout="positioned"' not in content_html and editor_layout_version != "legacy":
+        # Older editor drafts were rebuilt as flowing paragraphs. Reconstruct the
+        # working copy from the unchanged original PDF so existing documents get
+        # the same positioned layout as newly uploaded PDFs. Keep the old draft
+        # asset as a recoverable copy before switching the active HTML pointer.
+        try:
+            import asyncio
+
+            from app.common.services.pdf_editor import pdf_to_editor_html
+
+            original_pdf = await _read_editor_storage(doc.file_url)
+            positioned_html = await asyncio.to_thread(pdf_to_editor_html, original_pdf)
+            if 'data-pdf-layout="positioned"' in positioned_html:
+                positioned_bytes = positioned_html.encode("utf-8")
+                stored = await asyncio.to_thread(
+                    local_save_bytes,
+                    positioned_bytes,
+                    "content.html",
+                    folder="pdf-editor-content",
+                )
+                if not previous_url:
+                    previous_key = metadata.get("editor_content_key")
+                    previous_url = metadata.get("editor_content_url")
+                metadata = {
+                    **metadata,
+                    "editor_content_key": stored["key"],
+                    "editor_content_url": stored["url"],
+                    "editor_layout_version": "positioned",
+                    "editor_layout_migrated_at": datetime.now(timezone.utc).isoformat(),
+                    "legacy_editor_content_key": previous_key,
+                    "legacy_editor_content_url": previous_url,
+                }
+                doc.metadata = metadata
+                await doc.save()
+                content_html = positioned_html
+                layout_migrated = True
+        except Exception:
+            # Keep older drafts available if source reconstruction is unavailable.
+            logger.exception("PDF editor legacy layout migration failed")
     saved_at = None
     try:
         saved_at = datetime.fromisoformat(metadata["editor_saved_at"])
@@ -1447,6 +1492,37 @@ async def get_pdf_editor_content(
         content_html=content_html,
         original_file_name=doc.original_file_name,
         saved_at=saved_at,
+        layout_migrated=layout_migrated,
+        previous_draft_available=bool(metadata.get("legacy_editor_content_url")),
+    )
+
+
+@router.get("/{document_id}/pdf-editor/previous", response_model=PdfEditorContentOut)
+async def get_previous_pdf_editor_draft(
+    document_id: UUID,
+    user: User = Depends(get_current_user),
+) -> PdfEditorContentOut:
+    """Return the pre-migration draft so a user can recover earlier edits."""
+    doc = await Document.get_or_none(id=document_id, user_id=user.id, deleted_at=None)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found")
+    metadata = _pdf_editor_metadata(doc)
+    previous_url = metadata.get("legacy_editor_content_url")
+    if not previous_url:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No earlier draft is available.")
+    try:
+        from app.common.services.pdf_editor import sanitize_editor_html
+
+        content_html = sanitize_editor_html((await _read_editor_storage(previous_url)).decode("utf-8"))
+    except Exception as exc:
+        logger.exception("Previous PDF editor draft read failed")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="The earlier draft could not be loaded.") from exc
+    return PdfEditorContentOut(
+        document_id=doc.id,
+        content_html=content_html,
+        original_file_name=doc.original_file_name,
+        saved_at=None,
+        previous_draft_available=True,
     )
 
 
@@ -1490,6 +1566,7 @@ async def save_pdf_editor_content(
         "editor_content_key": stored["key"],
         "editor_content_url": stored["url"],
         "editor_saved_at": saved_at.isoformat(),
+        "editor_layout_version": "positioned" if 'data-pdf-layout="positioned"' in content_html else "legacy",
     }
     doc.status = DocumentStatus.DRAFT
     # Saving new content invalidates any earlier exported copy.
