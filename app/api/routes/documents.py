@@ -1322,6 +1322,9 @@ async def restamp_document(
             header=p.header,
             col_widths=p.col_widths,
             border_color=p.border_color,
+            fill_color=p.fill_color,
+            stroke_width=p.stroke_width,
+            shape_type=p.shape_type,
             align=p.align,
             keep_proportion=p.keep_proportion,
         )

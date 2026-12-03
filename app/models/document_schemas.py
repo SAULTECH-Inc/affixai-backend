@@ -131,7 +131,7 @@ class PlacementDto(BaseModel):
         default="text",
         description=(
             "text | number | date | time | initials | signature | photo "
-            "| image | link | richtext | table"
+            "| image | link | richtext | table | line | shape"
         ),
     )
     page: int = Field(ge=0)
@@ -161,6 +161,9 @@ class PlacementDto(BaseModel):
     header: bool = True
     col_widths: list[float] | None = None
     border_color: str = "#333333"
+    fill_color: str | None = None
+    stroke_width: float = Field(default=1.5, ge=0.5, le=20.0)
+    shape_type: Literal["rectangle", "ellipse", "triangle"] = "rectangle"
     align: str = Field(default="left", description="left | right | center | justify")
     keep_proportion: bool = True
 
