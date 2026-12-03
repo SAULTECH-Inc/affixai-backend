@@ -131,7 +131,7 @@ class PlacementDto(BaseModel):
         default="text",
         description=(
             "text | number | date | time | initials | signature | photo "
-            "| image | link | richtext | table | line | shape"
+            "| image | link | richtext | table | line | shape | text_edit"
         ),
     )
     page: int = Field(ge=0)
@@ -140,6 +140,7 @@ class PlacementDto(BaseModel):
     # Text-ish placements
     value: str | None = None       # if set, overrides field_name lookup
     field_name: str | None = None  # vault field to pull value from
+    original_text: str | None = Field(default=None, max_length=1000)
     fontsize: float = 10.0
     # Image-ish placements
     width: float = 180.0

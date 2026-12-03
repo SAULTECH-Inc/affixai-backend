@@ -30,7 +30,7 @@ from app.common.services.signature_processing import remove_signature_background
 
 
 PlacementKind = Literal[
-    "text", "number", "date", "time", "initials", "signature", "photo",
+    "text", "number", "date", "time", "initials", "text_edit", "signature", "photo",
     # Phase 2 authoring kinds.
     "image", "link", "richtext", "table", "line", "shape",
 ]
@@ -46,6 +46,7 @@ class Placement:
     # Text fields use these:
     value: str | None = None             # explicit text (overrides field_name lookup)
     field_name: str | None = None        # look up in vault
+    original_text: str | None = None     # kind="text_edit" — selected source text
     fontsize: float = 10.0
     # Image fields use width/height for the rect:
     width: float = 180.0
@@ -307,7 +308,9 @@ def _dedup_placements(placements: list[Placement], *, threshold: float = 30.0) -
             and abs(q.x - p.x) < threshold
             and abs(q.y - p.y) < threshold
             for q in kept
-        ) and p.kind not in {"line", "shape", "table", "richtext", "link"}:
+        ) and p.kind not in {
+            "line", "shape", "table", "richtext", "link", "text_edit"
+        }:
             continue
         kept.append(p)
     return list(reversed(kept))
@@ -556,7 +559,88 @@ async def restamp_pdf(
     if before != len(placements):
         logger.info(f"deduped placements: {before} → {len(placements)}")
 
+    # Replace selected, selectable PDF text before drawing any other
+    # placements. Transparent redactions remove the source glyphs while
+    # retaining vector rules and lines underneath the text.
+    text_edits_by_page: dict[int, list[Placement]] = {}
+    for placement in placements:
+        if placement.kind != "text_edit":
+            continue
+        if placement.page < 0 or placement.page >= page_count:
+            outcome.failed += 1
+            outcome.errors.append(
+                f"text edit on page {placement.page} is out of range ({page_count} pages)"
+            )
+            continue
+
+        page = doc[placement.page]
+        page_w, page_h = page.rect.width, page.rect.height
+        try:
+            if placement.width <= 0 or placement.height <= 0:
+                raise ValueError("selected text area is empty")
+
+            x0 = max(0.0, min(placement.x, page_w))
+            y0 = max(0.0, min(placement.y, page_h))
+            x1 = max(x0, min(placement.x + placement.width, page_w))
+            y1 = max(y0, min(placement.y + placement.height, page_h))
+            rect = fitz.Rect(x0, y0, x1, y1)
+            if rect.is_empty or rect.width < 0.5 or rect.height < 0.5:
+                raise ValueError("selected text area is outside the page")
+
+            # A scanned page can expose an invisible OCR layer for selection,
+            # while its visible words remain pixels in a page image. Avoid
+            # producing a file with both the old image text and new overlay.
+            for image in page.get_image_info(xrefs=True):
+                image_rect = fitz.Rect(image.get("bbox", (0, 0, 0, 0)))
+                overlap = rect & image_rect
+                if not overlap.is_empty and overlap.get_area() >= rect.get_area() * 0.4:
+                    raise ValueError(
+                        "selected text overlaps image content; scanned text cannot be replaced yet"
+                    )
+
+            # Redaction replacement text supports PDF Base-14 fonts only.
+            fontname = (
+                "helv"
+                if is_custom_family(placement.font_family)
+                else resolve_fontname(
+                    placement.font_family,
+                    bold=placement.bold,
+                    italic=placement.italic,
+                )
+            )
+            replacement = (placement.value or "").strip()
+            page.add_redact_annot(
+                rect,
+                text=replacement or None,
+                fontname=fontname,
+                fontsize=max(4.0, min(72.0, placement.fontsize)),
+                align=fitz.TEXT_ALIGN_LEFT,
+                fill=False,
+                text_color=parse_color(placement.color),
+                cross_out=False,
+            )
+            text_edits_by_page.setdefault(placement.page, []).append(placement)
+        except Exception as exc:
+            outcome.failed += 1
+            outcome.errors.append(
+                f"text edit on page {placement.page} could not be prepared: {exc}"
+            )
+
+    for page_index, page_edits in text_edits_by_page.items():
+        try:
+            doc[page_index].apply_redactions(images=0, graphics=0, text=0)
+            outcome.placed += len(page_edits)
+        except Exception as exc:
+            outcome.failed += len(page_edits)
+            outcome.errors.append(
+                f"text edits on page {page_index} could not be applied: {exc}"
+            )
+
     for p in placements:
+        # Already handled in a page batch above so adjacent selections never
+        # cause the de-duplication used for image stamps to drop user edits.
+        if p.kind == "text_edit":
+            continue
         if p.page < 0 or p.page >= page_count:
             outcome.failed += 1
             outcome.errors.append(
