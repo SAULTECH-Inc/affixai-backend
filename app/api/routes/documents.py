@@ -1308,6 +1308,7 @@ async def restamp_document(
             y=p.y,
             value=p.value,
             field_name=p.field_name,
+            original_text=p.original_text,
             fontsize=p.fontsize,
             width=p.width,
             height=p.height,
@@ -1338,11 +1339,10 @@ async def restamp_document(
         pdf_bytes, placements, user.id, assets=assets
     )
 
-    stored = local_save_bytes(
-        stamped_bytes,
-        f"signed-{doc.original_file_name or 'document.pdf'}",
-        folder="signed",
-    )
+    has_content_edits = any(p.kind == "text_edit" for p in payload.placements)
+    output_prefix = "edited" if has_content_edits else "signed"
+    output_name = f"{output_prefix}-{doc.original_file_name or 'document.pdf'}"
+    stored = local_save_bytes(stamped_bytes, output_name, folder="signed")
 
     doc.completed_file_url = stored["url"]
     doc.completed_at = datetime.now(timezone.utc)
@@ -1372,7 +1372,7 @@ async def restamp_document(
         document_id=doc.id,
         download_url=_resolve_download_url(
             stored["url"],
-            filename=f"signed-{doc.original_file_name or 'document.pdf'}",
+            filename=output_name,
         ),
         placed=outcome.placed,
         failed=outcome.failed,
